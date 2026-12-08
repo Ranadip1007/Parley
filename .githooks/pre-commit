@@ -1,0 +1,53 @@
+#!/bin/sh
+# Parley pre-commit guard: refuses commits that would upload secrets.
+# Enabled automatically by `npm install` in the project root (the "prepare" script
+# runs `git config core.hooksPath .githooks`). Never prints secret values.
+
+staged=$(git diff --cached --name-only --diff-filter=ACMR)
+[ -z "$staged" ] && exit 0
+problems=0
+
+block() {
+    echo "  ✖ $1"
+    problems=1
+}
+
+# 1. Secret files by name (templates ending in .example are fine)
+for file in $staged; do
+    name=$(basename "$file")
+    case "$name" in
+        *.example) ;;
+        .env|.env.*|*.env) block "$file is an environment file" ;;
+        *.pem|*.key|*.p12|*.pfx|*.keystore|id_rsa*|id_ed25519*) block "$file looks like a private key or certificate" ;;
+        credentials.*|secrets.*|service-account*.json) block "$file looks like a credentials file" ;;
+    esac
+done
+
+# 2. Real values from backend/.env must not appear in staged content
+if [ -f backend/.env ]; then
+    values=$(sed -n -E 's/^[[:space:]]*[A-Z0-9_]*(SECRET|PASSWORD|CREDENTIAL|TOKEN|KEY|URI)[A-Z0-9_]*[[:space:]]*=[[:space:]]*["'\'']?([^"'\'']{8,})["'\'']?[[:space:]]*$/\2/p' backend/.env)
+    passwords=$(grep -oE '://[^:/@]+:[^@]{6,}@' backend/.env | sed -E 's#^://[^:]+:##; s#@$##')
+    for value in $values $passwords; do
+        if git diff --cached -U0 | grep -F -q -- "$value"; then
+            block "a real value from backend/.env appears in the staged changes"
+            break
+        fi
+    done
+fi
+
+# 3. Common credential formats
+# (added lines only; documented placeholders such as username:password are allowed)
+if git diff --cached -U0 -- . ':(exclude)scripts/check-security.ps1' ':(exclude).githooks/*' \
+    | grep -E '^\+' \
+    | grep -v -E 'username:password|<user(name)?>:<password>' \
+    | grep -q -E 'mongodb(\+srv)?://[^:/@ ]+:[^@ ]+@[a-z0-9.-]+|-----BEGIN [A-Z ]*PRIVATE KEY-----|sk_live_[0-9a-zA-Z]{16,}|ghp_[A-Za-z0-9]{36}|AIza[0-9A-Za-z_-]{35}|AKIA[0-9A-Z]{16}|xox[bp]-[0-9A-Za-z-]{20,}'; then
+    block "staged changes contain something that looks like a real credential (database URL with password, private key or API token)"
+fi
+
+if [ "$problems" -ne 0 ]; then
+    echo ""
+    echo "Commit blocked: secrets belong in backend/.env, which Git ignores."
+    echo "Unstage the file with: git restore --staged <file>"
+    exit 1
+fi
+exit 0
